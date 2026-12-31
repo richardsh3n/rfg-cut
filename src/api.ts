@@ -1,10 +1,30 @@
 import type { MediaSource } from './project'
 
-export type ExportJob = { id: string; status: 'queued' | 'running' | 'completed' | 'failed'; progress: number; error?: string; url?: string }
+export class ApiError extends Error {
+  status: number
+  constructor(message: string, status: number) {
+    super(message)
+    this.status = status
+  }
+}
+
+export type ExportJob = {
+  frameLock?: { mode: 'align' | 'cap' | 'frames'; target: number; changes: number }
+  duration?: number
+  id: string
+  status: 'queued' | 'running' | 'completed' | 'failed'
+  progress: number
+  error?: string
+  url?: string
+}
 export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
-  const response = await fetch(`/api${path}`, { ...init, headers: { 'content-type': 'application/json', ...init.headers }, signal: init.signal ?? AbortSignal.timeout(15_000) })
+  const response = await fetch(`/api${path}`, {
+    ...init,
+    headers: { 'content-type': 'application/json', ...init.headers },
+    signal: init.signal ?? AbortSignal.timeout(15_000),
+  })
   const body = await response.json().catch(() => null)
-  if (!response.ok) throw new Error(body?.error ?? `本机服务暂时不可用（${response.status}）`)
+  if (!response.ok) throw new ApiError(body?.error ?? `本机服务暂时不可用（${response.status}）`, response.status)
   return body as T
 }
 
@@ -14,7 +34,9 @@ export function importMedia(file: File, progress: (value: number) => void, signa
     request.open('POST', `/api/media?name=${encodeURIComponent(file.name)}&type=${encodeURIComponent(file.type)}`)
     request.setRequestHeader('content-type', 'application/octet-stream')
     request.timeout = 10 * 60_000
-    request.upload.onprogress = (event) => { if (event.lengthComputable) progress(event.loaded / event.total) }
+    request.upload.onprogress = (event) => {
+      if (event.lengthComputable) progress(event.loaded / event.total)
+    }
     const abort = () => request.abort()
     signal.addEventListener('abort', abort, { once: true })
     request.onloadend = () => signal.removeEventListener('abort', abort)
@@ -26,7 +48,9 @@ export function importMedia(file: File, progress: (value: number) => void, signa
         const data = JSON.parse(request.responseText)
         if (request.status < 200 || request.status >= 300) throw new Error(data.error ?? '素材导入失败')
         resolve(data)
-      } catch (error) { reject(error) }
+      } catch (error) {
+        reject(error)
+      }
     }
     if (signal.aborted) reject(new Error('已取消导入。'))
     else request.send(file)

@@ -111,11 +111,12 @@ export function validateSegments(segments: EditSegment[], duration: number): str
   if (!Number.isFinite(duration) || duration <= 0) return ['素材时长无效，请重新导入素材。']
   const active = segments.filter((segment) => segment.enabled)
   if (!active.length) return ['请至少选择一个片段。']
+  if (active.length > 300) errors.push('一次最多导出 300 段，请减少片段。')
   const ids = new Set<string>()
   for (const [index, segment] of active.entries()) {
     if (!segment.id || ids.has(segment.id)) errors.push(`第 ${index + 1} 个片段的标识为空或重复。`)
     ids.add(segment.id)
-    if (!Number.isFinite(segment.start) || !Number.isFinite(segment.end) || segment.start < 0 || segment.end <= segment.start) errors.push(`第 ${index + 1} 个片段的时间范围无效。`)
+    if (!Number.isFinite(segment.start) || !Number.isFinite(segment.end) || segment.start < 0 || segment.end - segment.start < 0.04 - 1e-8) errors.push(`第 ${index + 1} 个片段的时间范围无效，至少需 0.04 秒。`)
     if (segment.end > duration + 0.001) errors.push(`第 ${index + 1} 个片段超出原片时长。`)
   }
   const sorted = [...active].sort((left, right) => left.start - right.start)

@@ -45,6 +45,8 @@ export function validateNarrativePlan(input, context) {
     if (!text(beat.role) || !text(beat.editReason)) throw new Error(`第 ${index + 1} 个片段缺少叙事作用或编辑理由。`)
     return { id: `beat-${index + 1}`, ...sourceRange(beat, lines, index), role: text(beat.role), editReason: text(beat.editReason) }
   })
+  const ordered = [...beats].sort((a,b) => a.start - b.start)
+  if (ordered.some((beat,i) => i > 0 && beat.start < ordered[i-1].end - 0.001)) throw new Error('草案中有重复或重叠的原片范围，请重新选段。')
   return { kind: 'rfg-cut-narrative-plan/v1', contextId: context.contextId, projectId: context.projectId, sourceId: context.sourceId,
     sourceMedia: context.sourceMedia, title: text(input.title), summary: text(input.summary), targetScript: context.targetScript || '',
     reviewRequired: true, beats, warnings: (input.warnings ?? []).map(text).filter(Boolean),

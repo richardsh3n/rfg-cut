@@ -1,10 +1,6 @@
 export type TranscriptLine = { start: number; end: number; text: string }
 export type CleanupCandidate = { type: '口癖' | '停顿' | '换气口'; start: number; end: number; note: string }
-
-type WorkerMessage =
-  | { type: 'progress'; progress: number; status: string }
-  | { type: 'complete'; transcript: TranscriptLine[] }
-  | { type: 'error'; message: string }
+import { defaultTranscriptionModel, normalizeProgress, type TranscriptionModelId, type TranscriptionWorkerRequest, type TranscriptionWorkerResponse } from './transcriptionModels'
 
 function toMono16k(buffer: AudioBuffer) {
   const targetRate = 16_000
@@ -43,7 +39,7 @@ export async function decodeMediaFile(file: File) {
   }
 }
 
-export function transcribeLocal(audio: Float32Array, onProgress: (progress: number, status: string) => void, signal?: AbortSignal) {
+function workerTask(message: TranscriptionWorkerRequest, onProgress: (progress: number, status: string) => void, signal?: AbortSignal) {
   return new Promise<TranscriptLine[]>((resolve, reject) => {
     const worker = new Worker(new URL('./whisper.worker.ts', import.meta.url), { type: 'module' })
     let settled = false
@@ -57,14 +53,25 @@ export function transcribeLocal(audio: Float32Array, onProgress: (progress: numb
     const abort = () => finish(() => reject(new DOMException('转写已取消。', 'AbortError')))
     if (signal?.aborted) { abort(); return }
     signal?.addEventListener('abort', abort, { once: true })
-    worker.onmessage = ({ data }: MessageEvent<WorkerMessage>) => {
-      if (data.type === 'progress') onProgress(data.progress, data.status)
+    worker.onmessage = ({ data }: MessageEvent<TranscriptionWorkerResponse>) => {
+      if (data.type === 'progress') onProgress(normalizeProgress(data.progress), data.status)
       if (data.type === 'complete') finish(() => resolve(data.transcript))
+      if (data.type === 'ready') finish(() => resolve([]))
       if (data.type === 'error') finish(() => reject(new Error(data.message)))
     }
     worker.onerror = () => finish(() => reject(new Error('本地转写工作线程异常退出。')))
-    worker.postMessage({ type: 'transcribe', audio }, [audio.buffer])
+    worker.onmessageerror = () => finish(() => reject(new Error('本地转写工作线程返回了无法读取的结果。')))
+    if (message.type === 'transcribe') worker.postMessage(message, [message.audio.buffer])
+    else worker.postMessage(message)
   })
+}
+
+export function transcribeLocal(audio: Float32Array, onProgress: (progress: number, status: string) => void, signal?: AbortSignal, model: TranscriptionModelId = defaultTranscriptionModel) {
+  return workerTask({ type: 'transcribe', audio, model }, onProgress, signal)
+}
+
+export async function prepareTranscriptionModel(model: TranscriptionModelId, onProgress: (progress: number, status: string) => void, signal?: AbortSignal) {
+  await workerTask({ type: 'prepare', model }, onProgress, signal)
 }
 
 export function formatTime(seconds: number, withMilliseconds = false) {

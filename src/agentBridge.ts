@@ -1,5 +1,6 @@
 import type { Briefing } from './handoff'
 import type { TranscriptLine } from './transcription'
+import type { Project } from './project'
 
 export type CodexEditContext = {
   projectId?: string
@@ -13,7 +14,14 @@ export type CodexEditContext = {
 }
 
 export type AgentCleanupCandidate = { type: string; start: number; end: number; reason: string; text?: string }
-export type AgentHighlight = { id: string; start: number; end: number; title: string; reason: string; transcript: string }
+export type AgentHighlight = {
+  id: string
+  start: number
+  end: number
+  title: string
+  reason: string
+  transcript: string
+}
 export type AgentReviewPlan = {
   kind: 'rfg-cut-review-plan/v1'
   sourceMedia: string
@@ -50,4 +58,24 @@ export type AgentBridgeSession = {
   context: CodexEditContext | null
   reviewPlan: AgentReviewPlan | null
   narrativePlan: AgentNarrativePlan | null
+}
+
+// Server-generated line IDs and object key order are irrelevant to editorial identity.
+export function matchesContext(project: Project, context?: CodexEditContext | null) {
+  if (
+    !context?.hasActualTranscript ||
+    !project.source ||
+    context.projectId !== project.id ||
+    context.sourceId !== project.source.id ||
+    project.targetScript !== (context.targetScript ?? '') ||
+    !project.transcript.length ||
+    context.transcript.length !== project.transcript.length
+  )
+    return false
+  const fields = ['goal', 'audience', 'keyMessage', 'callToAction'] as const
+  if (fields.some((key) => project.briefing[key] !== context.briefing?.[key])) return false
+  return project.transcript.every(({ start, end, text }, i) => {
+    const line = context.transcript[i]
+    return line.start === start && line.end === end && line.text === text.trim()
+  })
 }

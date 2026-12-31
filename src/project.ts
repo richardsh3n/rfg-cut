@@ -109,6 +109,8 @@ export function parseProject(value: unknown): Project {
       ...(raw.audioUrl === undefined ? {} : { audioUrl: string(raw.audioUrl, '转写音轨地址', false) }),
     }
     if (source.duration <= 0 || (!source.hasAudio && !source.hasVideo)) throw new Error('素材需要有效时长和至少一条媒体轨道。')
+    if (!/^[a-z0-9_-]+$/i.test(source.id) || source.url !== '/api/media/' + source.id ||
+      (source.audioUrl !== undefined && source.audioUrl !== source.url + '/audio')) throw new Error('项目中的媒体地址不属于本机素材库。')
   }
   const transcript = array(input.transcript, '原始逐字稿').map((entry) => {
     const raw = record(entry, '逐字稿段落')

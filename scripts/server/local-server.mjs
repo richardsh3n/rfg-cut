@@ -5,7 +5,8 @@ import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { pipeline } from 'node:stream/promises'
 import { Transform } from 'node:stream'
-import { probeMedia, renderSegments, runProcess, validateSegments } from '../../plugins/rfg-cut-agent/scripts/media-engine.mjs'
+import { planFrameExport } from '../../plugins/rfg-cut-agent/scripts/frame-plan.mjs'
+import { probeFrameInfo, probeMedia, renderSegments, runProcess, validateSegments } from '../../plugins/rfg-cut-agent/scripts/media-engine.mjs'
 import { validateNarrativePlan, validateReviewPlan, validateTranscript } from '../../plugins/rfg-cut-agent/scripts/plan-validation.mjs'
 
 const ID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/
@@ -26,7 +27,7 @@ async function readJson(request, maxBytes = 4_000_000) {
   try { return JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') } catch { throw errorWithStatus('请求不是有效 JSON。') }
 }
 
-export async function createRfgServer({ dataDir, maxUploadBytes = 8 * 1024 ** 3 } = {}) {
+export async function createRfgServer({ dataDir, webPort = 5173, serveApp, maxUploadBytes = 8 * 1024 ** 3 } = {}) {
   if (!dataDir) throw new Error('需要本机数据目录。')
   const mediaDir = join(dataDir, 'media')
   const exportDir = join(dataDir, 'exports')
@@ -83,7 +84,7 @@ export async function createRfgServer({ dataDir, maxUploadBytes = 8 * 1024 ** 3 
     if (origin) {
       let parsed
       try { parsed = new URL(origin) } catch { throw errorWithStatus('不允许这个请求来源。', 403) }
-      const allowedPorts = new Set(['5173', '4173', String(server.address()?.port)])
+      const allowedPorts = new Set([String(webPort), String(server.address()?.port)])
       if (parsed.protocol !== 'http:' || !['127.0.0.1', 'localhost', '[::1]'].includes(parsed.hostname) || !allowedPorts.has(parsed.port)) throw errorWithStatus('不允许这个请求来源。', 403)
       response.setHeader('access-control-allow-origin', origin)
       response.setHeader('vary', 'origin')
@@ -94,7 +95,7 @@ export async function createRfgServer({ dataDir, maxUploadBytes = 8 * 1024 ** 3 
   async function getHealth() {
     if (!health) {
       const checks = await Promise.allSettled(['ffmpeg', 'ffprobe'].map((command) => runProcess(command, ['-version'], { timeout: 5000 })))
-      health = { ok: true, localOnly: true, version: '0.2.0', ffmpeg: checks[0].status === 'fulfilled', ffprobe: checks[1].status === 'fulfilled' }
+      health = { ok: true, localOnly: true, frameExport: '2997-v1', version: '0.3.0', ffmpeg: checks[0].status === 'fulfilled', ffprobe: checks[1].status === 'fulfilled' }
     }
     return health
   }
@@ -152,7 +153,7 @@ export async function createRfgServer({ dataDir, maxUploadBytes = 8 * 1024 ** 3 
       const source = findMedia(job.sourceId)
       job.status = 'running'
       await saveJob(job)
-      const rendered = await renderSegments(join(mediaDir, `${source.id}.media`), join(exportDir, `${job.id}.mp4`), job.segments, source, { signal: controller.signal, onProgress: (progress) => { job.progress = progress } })
+      const rendered = await renderSegments(join(mediaDir, `${source.id}.media`), join(exportDir, `${job.id}.mp4`), job.segments, source, { frameLock: job.frameLock, signal: controller.signal, onProgress: (progress) => { job.progress = progress } })
       Object.assign(job, { status: 'completed', progress: 1, duration: rendered.duration, url: `/api/exports/${job.id}/download` })
     } catch (error) {
       Object.assign(job, { status: 'failed', error: closing ? '服务已关闭，请重新导出。' : error.message })
@@ -168,6 +169,10 @@ export async function createRfgServer({ dataDir, maxUploadBytes = 8 * 1024 ** 3 
     try {
       authorize(request, response)
       const url = new URL(request.url, 'http://127.0.0.1')
+      if (serveApp && request.method === 'GET' && !url.pathname.startsWith('/api/')) {
+        if (await serveApp(url.pathname, response)) return
+        return send(response, 404, { error: '未找到页面。' })
+      }
       const path = url.pathname.startsWith('/api/') ? url.pathname.slice(4) : url.pathname
       if (request.method === 'OPTIONS') return send(response, 204, {})
       if (request.method === 'GET' && path === '/health') return send(response, 200, await getHealth())
@@ -197,6 +202,11 @@ export async function createRfgServer({ dataDir, maxUploadBytes = 8 * 1024 ** 3 
           await Promise.all([unlink(temporary).catch(() => {}), unlink(destination).catch(() => {})])
           throw error
         }
+      }
+      const timingRoute = /^\/media\/([^/]+)\/frame-info$/.exec(path)
+      if (request.method === 'GET' && timingRoute) {
+        const source = findMedia(timingRoute[1])
+        return send(response, 200, await probeFrameInfo(join(mediaDir, `${source.id}.media`)))
       }
       const mediaRoute = /^\/media\/([^/]+)(\/audio)?$/.exec(path)
       if (request.method === 'GET' && mediaRoute) {
@@ -248,9 +258,25 @@ export async function createRfgServer({ dataDir, maxUploadBytes = 8 * 1024 ** 3 
         if (body.contextId) checkContext(body)
         const source = findMedia(body.sourceId)
         if (!(await getHealth()).ffmpeg) throw errorWithStatus('请安装 FFmpeg 后重启服务。', 503)
-        const segments = validateSegments(body.segments, source.duration)
+        let segments = validateSegments(body.segments, source.duration)
+        let frameLock
+        if (body.frameLock !== undefined) {
+          const request = body.frameLock
+          if (request?.approved !== true) throw errorWithStatus('请先确认本次导出的切点变化。')
+          const { sourceFrames } = await probeFrameInfo(join(mediaDir, `${source.id}.media`))
+          const plan = planFrameExport(segments, request, sourceFrames)
+          if (plan.target !== request.target) throw errorWithStatus('目标帧数已变化，请重新预览。', 409)
+          segments = plan.cuts.map(({ start, end }) => ({ start, end }))
+          frameLock = {
+            mode: request.mode, approved: true, target: plan.target, changes: plan.changes,
+            ...(request.mode === 'align' ? {} : { value: request.value }),
+          }
+        }
         if ([...jobs.values()].filter((job) => ['running', 'queued'].includes(job.status)).length >= 5) throw errorWithStatus('已有 5 个导出任务，请等待完成后再试。', 429)
-        const job = { id: randomUUID(), projectId: body.projectId, sourceId: source.id, status: 'queued', progress: 0, segments, createdAt: new Date().toISOString() }
+        const id = body.jobId ?? randomUUID()
+        if (typeof id !== 'string' || !ID.test(id)) throw errorWithStatus('导出任务编号无效。')
+        if (jobs.has(id)) throw errorWithStatus('导出任务编号已存在。', 409)
+        const job = { id, projectId: body.projectId, sourceId: source.id, status: 'queued', progress: 0, segments, ...(frameLock ? { frameLock } : {}), createdAt: new Date().toISOString() }
         jobs.set(job.id, job)
         await saveJob(job)
         send(response, 202, { ...job })
